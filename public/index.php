@@ -11,21 +11,26 @@ $currentStaffId = (int)$_SESSION['staff_id'];
 $userRole = $_SESSION['role'] ?? 'Teacher';
 $isCoverSupervisor = ($userRole === 'Cover Supervisor');
 $isTeacher = ($userRole === 'Teacher');
+$isSLT = ($userRole === 'SLT Member');
 
 $validDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
 $todayName = date('l');
 $activeDay = in_array($todayName, $validDays, true) ? $todayName : 'Monday';
 
-// Ensure schema columns exist for cover status tracking & personal timetable tokens
+// Ensure schema columns exist for cover status tracking, supply payment & personal timetable tokens
 $schemaUpdates = [
     "ALTER TABLE Allocation ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'Assigned'",
     "ALTER TABLE Allocation ADD COLUMN acknowledged_at DATETIME NULL DEFAULT NULL",
     "ALTER TABLE Allocation ADD COLUMN completed_at DATETIME NULL DEFAULT NULL",
-    "ALTER TABLE Staff ADD COLUMN calendar_token VARCHAR(64) NULL DEFAULT NULL UNIQUE"
+    "ALTER TABLE Staff ADD COLUMN calendar_token VARCHAR(64) NULL DEFAULT NULL UNIQUE",
+    "ALTER TABLE Absences ADD COLUMN payment DECIMAL(10,2) NOT NULL DEFAULT 0.00"
 ];
 foreach ($schemaUpdates as $ddl) {
     try {
         $pdo->exec($ddl);
+        if (str_contains($ddl, 'ADD COLUMN payment')) {
+            $pdo->exec("UPDATE Absences SET payment = 78.24 WHERE payment = 0");
+        }
     } catch (PDOException $e) {
         // Column already exists
     }
@@ -55,10 +60,6 @@ if (!empty($missingTokens)) {
 
 $successMsg = '';
 $errorMsg = '';
-
-if (isset($_GET['info']) && $_GET['info'] === 'lesson_plan') {
-    $successMsg = "Lesson details, year group, room, and absent teacher info are listed under Assigned Cover Today below. Dedicated lesson plan attachments will be added in Resources.";
-}
 
 // =========================================================================
 // POST HANDLERS
@@ -113,7 +114,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['cover_action'], $_POS
             $teacherDisplay = trim($_SESSION['user_name'] ?? 'Teacher');
             $lessonSummary = "P" . (int)$allocRow['period'] . " " . $allocRow['subject'] . " (" . $allocRow['year_group'] . ") in " . $allocRow['Room'];
 
-            // Fetch all active Cover Supervisors to notify
             $supervisors = $pdo->query("SELECT staff_id FROM Staff WHERE role = 'Cover Supervisor' AND is_active = 1")->fetchAll(PDO::FETCH_COLUMN);
             $notifInsert = $pdo->prepare("INSERT INTO Notification (staff_id, message, is_read) VALUES (?, ?, 0)");
 
@@ -158,6 +158,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['log_absence_submit'])
         $absentStaffId = (int)($_POST['absent_staff_id'] ?? 0);
         $absenceDate = trim($_POST['absence_date'] ?? '');
         $absenceReason = trim($_POST['absence_reason'] ?? '');
+        $supplyPayment = max(0, (float)($_POST['supply_payment'] ?? 0));
 
         if ($absentStaffId <= 0 || $absenceDate === '') {
             $errorMsg = "Please select a staff member and a valid absence date.";
@@ -168,8 +169,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['log_absence_submit'])
             if ($dupStmt->fetch()) {
                 $errorMsg = "This staff member is already logged as absent on that date.";
             } else {
-                $insertAbsence = $pdo->prepare("INSERT INTO Absences (staff_id, date, reason) VALUES (?, ?, ?)");
-                if ($insertAbsence->execute([$absentStaffId, $absenceDate, $absenceReason !== '' ? $absenceReason : 'Unplanned Absence'])) {
+                $insertAbsence = $pdo->prepare("INSERT INTO Absences (staff_id, date, reason, payment) VALUES (?, ?, ?, ?)");
+                if ($insertAbsence->execute([$absentStaffId, $absenceDate, $absenceReason !== '' ? $absenceReason : 'Unplanned Absence', $supplyPayment])) {
                     $staffNameStmt = $pdo->prepare("SELECT first_Name, last_name FROM Staff WHERE staff_id = ?");
                     $staffNameStmt->execute([$absentStaffId]);
                     $staffRow = $staffNameStmt->fetch();
@@ -215,19 +216,137 @@ foreach ($notifications as $notif) {
 // =========================================================================
 // ROLE-SPECIFIC QUERIES
 // =========================================================================
-if ($isTeacher) {
-    // Teacher profile info (hours + personal calendar token)
+if ($isSLT) {
+    $sltStream = strtolower(trim($_GET['stream'] ?? 'weekly'));
+    if (!in_array($sltStream, ['weekly', 'monthly', 'termly'], true)) {
+        $sltStream = 'weekly';
+    }
+    $sltDays = $sltStream === 'monthly' ? 30 : ($sltStream === 'termly' ? 90 : 7);
+    $sltPeriodText = $sltStream === 'monthly' ? 'this month' : ($sltStream === 'termly' ? 'this term' : 'this week');
+
+    $sltAbsStmt = $pdo->prepare("
+        SELECT 
+            COUNT(DISTINCT staff_id) AS absent_staff_count,
+            COALESCE(SUM(payment), 0) AS total_supply_spend
+        FROM Absences
+        WHERE date >= DATE_SUB(CURRENT_DATE, INTERVAL ? DAY)
+    ");
+    $sltAbsStmt->execute([$sltDays]);
+    $sltAbsData = $sltAbsStmt->fetch() ?: ['absent_staff_count' => 0, 'total_supply_spend' => 0];
+    $sltAbsentCount = (int)$sltAbsData['absent_staff_count'];
+    $sltSupplySpend = (float)$sltAbsData['total_supply_spend'];
+
+    $sltAllocStmt = $pdo->prepare("
+        SELECT 
+            al.allocation_id,
+            al.date,
+            al.status,
+            t.period,
+            t.subject,
+            t.Room,
+            COALESCE(t.year_group, 'Y10') AS year_group,
+            cs.first_Name AS cover_first,
+            cs.last_name AS cover_last,
+            cs.subject AS cover_dept
+        FROM Allocation al
+        INNER JOIN Timetable t ON al.timetable_id = t.timetable_id
+        INNER JOIN Staff cs ON al.staff_id = cs.staff_id
+        WHERE al.date >= DATE_SUB(CURRENT_DATE, INTERVAL ? DAY)
+        ORDER BY al.date DESC, t.period ASC
+    ");
+    $sltAllocStmt->execute([$sltDays]);
+    $sltAllocations = $sltAllocStmt->fetchAll();
+
+    $sltAssigned = 0;
+    $sltAck = 0;
+    $sltComp = 0;
+    $sltDeptMap = [];
+    $sltDateMap = [];
+
+    foreach ($sltAllocations as $sa) {
+        $st = $sa['status'] ?? 'Assigned';
+        if ($st === 'Completed') {
+            $sltComp++;
+        } elseif ($st === 'Acknowledged') {
+            $sltAck++;
+        } else {
+            $sltAssigned++;
+        }
+        $dept = $sa['cover_dept'] ?: 'General';
+        $sltDeptMap[$dept] = ($sltDeptMap[$dept] ?? 0) + 1;
+
+        $dLbl = date('d M', strtotime($sa['date']));
+        $sltDateMap[$dLbl] = ($sltDateMap[$dLbl] ?? 0) + 1;
+    }
+
+    // Build Pie SVG slices for Cover Equity Graphs
+    $hivemindPalette = ['#2F444C', '#FF8C00', '#1C98ED', '#457A00', '#E31919', '#000000'];
+    $pieSlices = [];
+    $totalDeptCount = array_sum($sltDeptMap);
+
+    if ($totalDeptCount > 0) {
+        $cumAngle = -90.0;
+        $colorIdx = 0;
+        foreach ($sltDeptMap as $dName => $dCount) {
+            $fraction = $dCount / $totalDeptCount;
+            $sweep = $fraction * 360.0;
+            $startRad = deg2rad($cumAngle);
+            $endRad = deg2rad($cumAngle + $sweep);
+            $cx = 50;
+            $cy = 50;
+            $r = 42;
+            $x1 = $cx + $r * cos($startRad);
+            $y1 = $cy + $r * sin($startRad);
+            $x2 = $cx + $r * cos($endRad);
+            $y2 = $cy + $r * sin($endRad);
+            $largeArc = $sweep > 180 ? 1 : 0;
+            $hex = $hivemindPalette[$colorIdx % count($hivemindPalette)];
+
+            $pieSlices[] = [
+                'label' => $dName,
+                'count' => $dCount,
+                'pct' => round($fraction * 100),
+                'color' => $hex,
+                'is_full' => ($sweep >= 359.9),
+                'd' => sprintf("M %.2f %.2f L %.2f %.2f A %.2f %.2f 0 %d 1 %.2f %.2f Z", $cx, $cy, $x1, $y1, $r, $r, $largeArc, $x2, $y2)
+            ];
+            $cumAngle += $sweep;
+            $colorIdx++;
+        }
+    }
+
+    // Build Line SVG points for Recurring Teacher Use
+    $sltDateMap = array_reverse($sltDateMap, true);
+    if (empty($sltDateMap)) {
+        $sltDateMap = [
+            date('d M', strtotime('-3 days')) => 0,
+            date('d M', strtotime('-2 days')) => 0,
+            date('d M', strtotime('-1 day')) => 0,
+            date('d M') => 0
+        ];
+    } elseif (count($sltDateMap) === 1) {
+        $onlyKey = array_key_first($sltDateMap);
+        $onlyVal = $sltDateMap[$onlyKey];
+        $sltDateMap = [
+            date('d M', strtotime('-1 day')) => 0,
+            $onlyKey => $onlyVal
+        ];
+    }
+
+    $trendLabels = array_keys($sltDateMap);
+    $trendValues = array_values($sltDateMap);
+    $maxTrendVal = max(max($trendValues), 4);
+
+} elseif ($isTeacher) {
     $meStmt = $pdo->prepare("SELECT hours, subject, calendar_token FROM Staff WHERE staff_id = ? LIMIT 1");
     $meStmt->execute([$currentStaffId]);
     $meInfo = $meStmt->fetch() ?: ['hours' => 0, 'subject' => '', 'calendar_token' => ''];
 
-    // Build full personal timetable URL
     $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
     $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
     $baseDir = rtrim(dirname($_SERVER['SCRIPT_NAME']), '/\\');
     $personalTimetableUrl = $scheme . '://' . $host . $baseDir . '/personal_timetable.php?token=' . urlencode($meInfo['calendar_token']);
 
-    // Teacher's own regular scheduled lessons today
     $myLessonsStmt = $pdo->prepare("
         SELECT timetable_id, period, Room, subject, year_group, class_code
         FROM Timetable
@@ -237,7 +356,6 @@ if ($isTeacher) {
     $myLessonsStmt->execute([$currentStaffId, $activeDay]);
     $myRegularLessons = $myLessonsStmt->fetchAll();
 
-    // Cover lessons assigned to this teacher today
     $myCoverStmt = $pdo->prepare("
         SELECT 
             al.allocation_id,
@@ -265,7 +383,6 @@ if ($isTeacher) {
         }
     }
 } else {
-    // Cover Supervisor / SLT Dashboard Queries
     $absentCount = (int)$pdo->query("SELECT COUNT(DISTINCT staff_id) FROM Absences WHERE date = CURRENT_DATE")->fetchColumn();
 
     $totalAbsentLessonsStmt = $pdo->prepare("
@@ -353,6 +470,106 @@ if ($isTeacher) {
     <title>Dashboard - Hivemind ED</title>
     <link rel="stylesheet" href="style.css?v=8">
     <link rel="icon" href="fav.png">
+    <style>
+        .welcome-banner.slt-banner {
+            display: flex;
+            flex-direction: column;
+            align-items: stretch;
+            gap: 12px;
+        }
+        .slt-banner-bottom {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+            width: 100%;
+        }
+        .slt-stream-bar {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin: 0;
+        }
+        .slt-stream-label {
+            color: #FF8C00;
+            font-weight: 700;
+            font-size: 15px;
+        }
+        .slt-select {
+            background-color: #2F444C;
+            color: #FFFFFF;
+            border: 1px solid #2F444C;
+            border-radius: 8px;
+            padding: 7px 14px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .btn-export-csv {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            background-color: #2F444C;
+            color: #FFFFFF;
+            padding: 8px 18px;
+            border-radius: 20px;
+            font-size: 13px;
+            font-weight: 600;
+            text-decoration: none;
+            transition: opacity 0.2s ease;
+        }
+        .btn-export-csv:hover {
+            opacity: 0.9;
+        }
+        .stats-grid.slt-stats-grid {
+            align-items: stretch;
+        }
+        .stat-card.slt-kpi-card {
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            min-height: 165px;
+        }
+        .slt-card-visual {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            margin-top: 8px;
+            flex: 1;
+        }
+        .slt-legend-list {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--text-primary);
+            flex: 1;
+        }
+        .slt-legend-item {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            line-height: 1.2;
+        }
+        .slt-legend-dot {
+            width: 9px;
+            height: 9px;
+            border-radius: 50%;
+            flex-shrink: 0;
+        }
+        .slt-line-wrap {
+            width: 100%;
+            margin-top: 6px;
+        }
+        .slt-line-svg {
+            width: 100%;
+            height: 220px;
+            display: block;
+        }
+    </style>
 </head>
 <body>
     <div class="dashboard-wrapper">
@@ -374,7 +591,13 @@ if ($isTeacher) {
                     <img src="../assets/House-256.png" alt="Home" class="nav-icon">
                     <span class="nav-text">Home</span>
                 </a>
-                <?php if (!$isTeacher): ?>
+                <?php if ($isSLT): ?>
+                    <a href="reports.php" class="nav-link">
+                        <img src="../assets/reports.png" alt="Reports" class="nav-icon">
+                        <span class="nav-text">Reports</span>
+                    </a>
+                <?php endif; ?>
+                <?php if ($isCoverSupervisor): ?>
                     <a href="allocate.php" class="nav-link">
                         <img src="../assets/User-Add-256.png" alt="Assign Cover" class="nav-icon">
                         <span class="nav-text">Assign cover</span>
@@ -390,11 +613,11 @@ if ($isTeacher) {
                         <span class="nav-text">History</span>
                     </a>
                 <?php endif; ?>
-                <a href="#" class="nav-link">
+                <a href="resources.php" class="nav-link">
                     <img src="../assets/Folder-256.png" alt="Resources" class="nav-icon">
                     <span class="nav-text">Resources</span>
                 </a>
-                <a href="#" class="nav-link">
+                <a href="settings.php" class="nav-link">
                     <img src="../assets/Settings-02-256.png" alt="Settings" class="nav-icon">
                     <span class="nav-text">Settings</span>
                 </a>
@@ -422,7 +645,7 @@ if ($isTeacher) {
                     <button type="button" id="sidebarToggle" class="toggle-btn" aria-label="Toggle Navigation" aria-expanded="false" title="Toggle Sidebar">&#9776;</button>
                     <div class="search-bar">
                         <img src="../assets/dark_search.png" alt="Search" class="search-icon-img">
-                        <input type="text" id="dashboardSearch" data-filter-target="<?= $isTeacher ? '#teacherTodayTable' : '#dashboardTeachersTable' ?>" placeholder="Search...">
+                        <input type="text" id="dashboardSearch" data-filter-target="<?= $isSLT ? '#sltAllocationTable' : ($isTeacher ? '#teacherTodayTable' : '#dashboardTeachersTable') ?>" placeholder="Search...">
                     </div>
                 </div>
 
@@ -466,13 +689,215 @@ if ($isTeacher) {
                         </div>
                     </div>
 
-                    <a href="logout.php" class="header-icon-link" title="Log Out">
+                    <a href="settings.php" class="header-icon-link" title="Profile & Settings">
                         <img src="../assets/orange_profile.png" alt="Profile" class="header-icon">
                     </a>
                 </div>
             </header>
 
-            <?php if ($isTeacher): ?>
+            <?php if ($isSLT): ?>
+                <!-- =========================================================
+                     SENIOR LEADERSHIP TEAM (SLT) DASHBOARD VIEW
+                     ========================================================= -->
+                <section class="welcome-banner slt-banner">
+                    <h1>Hello <?= htmlspecialchars($_SESSION['user_name']); ?>!</h1>
+                    <div class="slt-banner-bottom">
+                        <form method="GET" action="index.php" class="slt-stream-bar">
+                            <label for="homeStreamSelect" class="slt-stream-label">Stream</label>
+                            <select name="stream" id="homeStreamSelect" class="slt-select" onchange="this.form.submit()">
+                                <option value="weekly" <?= $sltStream === 'weekly' ? 'selected' : '' ?>>Weekly</option>
+                                <option value="monthly" <?= $sltStream === 'monthly' ? 'selected' : '' ?>>Monthly</option>
+                                <option value="termly" <?= $sltStream === 'termly' ? 'selected' : '' ?>>Termly</option>
+                            </select>
+                        </form>
+
+                        <a href="reports.php?stream=<?= urlencode($sltStream) ?>&amp;export=csv" class="btn-export-csv">&#8681; Export CSV</a>
+                    </div>
+                </section>
+
+                <!-- 4 SLT Cards -->
+                <section class="stats-grid slt-stats-grid">
+                    <div class="stat-card slt-kpi-card">
+                        <span class="stat-title">Absent staff <?= htmlspecialchars($sltPeriodText) ?></span>
+                        <span class="stat-value"><?= $sltAbsentCount ?> Teachers</span>
+                        <span class="sub-detail">Unique staff absent in window</span>
+                    </div>
+
+                    <div class="stat-card slt-kpi-card">
+                        <span class="stat-title">Supply spending</span>
+                        <span class="stat-value">&pound;<?= number_format($sltSupplySpend, 2) ?></span>
+                        <span class="sub-detail">Recorded cover expenditure</span>
+                    </div>
+
+                    <div class="stat-card slt-kpi-card">
+                        <span class="stat-title">Cover Equity Graphs</span>
+                        <div class="slt-card-visual">
+                            <svg width="96" height="96" viewBox="0 0 100 100" aria-label="Cover Equity Chart">
+                                <?php if (empty($pieSlices)): ?>
+                                    <circle cx="50" cy="50" r="42" fill="#E6DFD3" stroke="#2F444C" stroke-width="2" />
+                                    <text x="50" y="54" text-anchor="middle" font-size="11" font-weight="700" fill="#2F444C">0 Cover</text>
+                                <?php else: ?>
+                                    <?php foreach ($pieSlices as $sl): ?>
+                                        <?php if ($sl['is_full']): ?>
+                                            <circle cx="50" cy="50" r="42" fill="<?= htmlspecialchars($sl['color']) ?>" />
+                                        <?php else: ?>
+                                            <path d="<?= htmlspecialchars($sl['d']) ?>" fill="<?= htmlspecialchars($sl['color']) ?>" stroke="#FFFFFF" stroke-width="1.5" />
+                                        <?php endif; ?>
+                                    <?php endforeach; ?>
+                                <?php endif; ?>
+                            </svg>
+
+                            <div class="slt-legend-list">
+                                <?php if (empty($pieSlices)): ?>
+                                    <div class="slt-legend-item">
+                                        <span class="slt-legend-dot" style="background:#2F444C;"></span>
+                                        <span>No cover logged</span>
+                                    </div>
+                                <?php else: ?>
+                                    <?php foreach (array_slice($pieSlices, 0, 4) as $sl): ?>
+                                        <div class="slt-legend-item">
+                                            <span class="slt-legend-dot" style="background:<?= htmlspecialchars($sl['color']) ?>;"></span>
+                                            <span><?= htmlspecialchars($sl['label']) ?> (<?= (int)$sl['pct'] ?>%)</span>
+                                        </div>
+                                    <?php endforeach; ?>
+                                <?php endif; ?>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="stat-card slt-kpi-card">
+                        <span class="stat-title">Compliance</span>
+                        <?php
+                            $maxBarVal = max($sltComp, $sltAck, $sltAssigned, 1);
+                            $hComp = max(6, (int)round(($sltComp / $maxBarVal) * 56));
+                            $hAck  = max(6, (int)round(($sltAck / $maxBarVal) * 56));
+                            $hOpen = max(6, (int)round(($sltAssigned / $maxBarVal) * 56));
+                            $compPct = ($sltComp + $sltAck + $sltAssigned) > 0
+                                ? round((($sltComp + $sltAck) / ($sltComp + $sltAck + $sltAssigned)) * 100)
+                                : 100;
+                        ?>
+                        <div class="slt-card-visual">
+                            <svg width="118" height="92" viewBox="0 0 120 94" aria-label="Compliance Bar Chart">
+                                <line x1="10" y1="72" x2="112" y2="72" stroke="#2F444C" stroke-width="1.5" />
+                                <rect x="18" y="<?= 72 - $hComp ?>" width="20" height="<?= $hComp ?>" rx="3" fill="#457A00" />
+                                <text x="28" y="<?= 68 - $hComp ?>" text-anchor="middle" font-size="10" font-weight="700" fill="#2F444C"><?= $sltComp ?></text>
+                                <text x="28" y="85" text-anchor="middle" font-size="10" font-weight="600" fill="#2F444C">Done</text>
+
+                                <rect x="50" y="<?= 72 - $hAck ?>" width="20" height="<?= $hAck ?>" rx="3" fill="#1C98ED" />
+                                <text x="60" y="<?= 68 - $hAck ?>" text-anchor="middle" font-size="10" font-weight="700" fill="#2F444C"><?= $sltAck ?></text>
+                                <text x="60" y="85" text-anchor="middle" font-size="10" font-weight="600" fill="#2F444C">Ack</text>
+
+                                <rect x="82" y="<?= 72 - $hOpen ?>" width="20" height="<?= $hOpen ?>" rx="3" fill="#E31919" />
+                                <text x="92" y="<?= 68 - $hOpen ?>" text-anchor="middle" font-size="10" font-weight="700" fill="#2F444C"><?= $sltAssigned ?></text>
+                                <text x="92" y="85" text-anchor="middle" font-size="10" font-weight="600" fill="#2F444C">Open</text>
+                            </svg>
+
+                            <div class="slt-legend-list">
+                                <div style="font-size:18px; font-weight:800; color:#2F444C;"><?= $compPct ?>%</div>
+                                <div class="slt-legend-item"><span class="slt-legend-dot" style="background:#457A00;"></span><span>Completed</span></div>
+                                <div class="slt-legend-item"><span class="slt-legend-dot" style="background:#1C98ED;"></span><span>Acknowledged</span></div>
+                                <div class="slt-legend-item"><span class="slt-legend-dot" style="background:#E31919;"></span><span>Assigned</span></div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Two Main SLT Panels -->
+                <section class="panels-grid">
+                    <div class="panel-card">
+                        <div class="panel-header">
+                            <h2>Recurring Teacher Use</h2>
+                            <span class="panel-subtext"><?= count($sltAllocations) ?> allocations</span>
+                        </div>
+
+                        <?php
+                            $svgW = 460;
+                            $svgH = 210;
+                            $padL = 36;
+                            $padR = 20;
+                            $padT = 20;
+                            $padB = 34;
+                            $plotW = $svgW - $padL - $padR;
+                            $plotH = $svgH - $padT - $padB;
+                            $ptCount = count($trendValues);
+                            $stepX = $ptCount > 1 ? ($plotW / ($ptCount - 1)) : $plotW;
+                            $coords = [];
+                            foreach ($trendValues as $i => $val) {
+                                $px = $padL + ($i * $stepX);
+                                $py = $padT + $plotH - (($val / $maxTrendVal) * $plotH);
+                                $coords[] = ['x' => round($px, 1), 'y' => round($py, 1), 'val' => $val, 'lbl' => $trendLabels[$i]];
+                            }
+                            $polyPoints = implode(' ', array_map(static fn($c) => $c['x'] . ',' . $c['y'], $coords));
+                            $areaPoints = $padL . ',' . ($padT + $plotH) . ' ' . $polyPoints . ' ' . ($padL + (($ptCount - 1) * $stepX)) . ',' . ($padT + $plotH);
+                        ?>
+                        <div class="slt-line-wrap">
+                            <svg class="slt-line-svg" viewBox="0 0 <?= $svgW ?> <?= $svgH ?>" preserveAspectRatio="none" aria-label="Recurring Teacher Use Line Chart">
+                                <?php for ($g = 0; $g <= 4; $g++):
+                                    $gy = round($padT + ($plotH * ($g / 4)), 1);
+                                    $gVal = (int)round($maxTrendVal * (1 - ($g / 4)));
+                                ?>
+                                    <line x1="<?= $padL ?>" y1="<?= $gy ?>" x2="<?= $svgW - $padR ?>" y2="<?= $gy ?>" stroke="#E6DFD3" stroke-width="1" />
+                                    <text x="<?= $padL - 8 ?>" y="<?= $gy + 4 ?>" text-anchor="end" font-size="11" font-weight="600" fill="#2F444C"><?= $gVal ?></text>
+                                <?php endfor; ?>
+
+                                <polygon points="<?= htmlspecialchars($areaPoints) ?>" fill="rgba(255, 140, 0, 0.14)" />
+                                <polyline fill="none" stroke="#FF8C00" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="<?= htmlspecialchars($polyPoints) ?>" />
+
+                                <?php foreach ($coords as $pt): ?>
+                                    <circle cx="<?= $pt['x'] ?>" cy="<?= $pt['y'] ?>" r="5" fill="#2F444C" stroke="#FF8C00" stroke-width="2" />
+                                    <text x="<?= $pt['x'] ?>" y="<?= $pt['y'] - 9 ?>" text-anchor="middle" font-size="11" font-weight="700" fill="#2F444C"><?= (int)$pt['val'] ?></text>
+                                    <text x="<?= $pt['x'] ?>" y="<?= $svgH - 10 ?>" text-anchor="middle" font-size="11" font-weight="600" fill="#2F444C"><?= htmlspecialchars($pt['lbl']) ?></text>
+                                <?php endforeach; ?>
+                            </svg>
+                        </div>
+
+                        <div class="panel-footer">
+                            <a href="reports.php?stream=<?= urlencode($sltStream) ?>" class="panel-footer-link">Open Full Analytics Report</a>
+                        </div>
+                    </div>
+
+                    <div class="panel-card">
+                        <div class="panel-header">
+                            <h2>Allocation History</h2>
+                            <span class="panel-subtext"><?= htmlspecialchars(ucfirst($sltStream)) ?></span>
+                        </div>
+
+                        <?php if (empty($sltAllocations)): ?>
+                            <div class="empty-state">No cover allocations recorded in this timeframe.</div>
+                        <?php else: ?>
+                            <div class="table-responsive">
+                                <table class="data-table" id="sltAllocationTable">
+                                    <thead>
+                                        <tr>
+                                            <th>TEACHER</th>
+                                            <th>PERIOD</th>
+                                            <th>LESSON</th>
+                                            <th>ROOM</th>
+                                            <th>Y GROUP</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <?php foreach (array_slice($sltAllocations, 0, 8) as $saRow): ?>
+                                            <tr>
+                                                <td><strong><?= htmlspecialchars(trim($saRow['cover_first'] . ' ' . $saRow['cover_last'])) ?></strong></td>
+                                                <td>P<?= (int)$saRow['period'] ?></td>
+                                                <td><?= htmlspecialchars($saRow['subject']) ?></td>
+                                                <td><?= htmlspecialchars($saRow['Room']) ?></td>
+                                                <td><?= htmlspecialchars($saRow['year_group']) ?></td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    </tbody>
+                                </table>
+                            </div>
+                        <?php endif; ?>
+
+                        <div class="panel-footer">
+                            <a href="reports.php?stream=<?= urlencode($sltStream) ?>" class="panel-footer-link">View Full Allocation History</a>
+                        </div>
+                    </div>
+                </section>
+
+            <?php elseif ($isTeacher): ?>
                 <!-- =========================================================
                      TEACHER DASHBOARD VIEW
                      ========================================================= -->
@@ -483,7 +908,7 @@ if ($isTeacher) {
                     </div>
                     <div class="banner-controls-row">
                         <a href="timetable.php" class="btn-allocate">View Timetable</a>
-                        <a href="index.php?info=lesson_plan#assignedCoverPanel" class="btn-new-issue">View Lesson Plan</a>
+                        <a href="resources.php" class="btn-new-issue">View Lesson Plan</a>
                     </div>
                 </section>
 
@@ -650,7 +1075,7 @@ if ($isTeacher) {
 
             <?php else: ?>
                 <!-- =========================================================
-                     COVER SUPERVISOR / SLT DASHBOARD VIEW
+                     COVER SUPERVISOR DASHBOARD VIEW
                      ========================================================= -->
                 <section class="welcome-banner">
                     <div>
@@ -832,6 +1257,11 @@ if ($isTeacher) {
                             <option value="Personal Leave">Personal Leave</option>
                             <option value="School Trip / Fixture">School Trip / Fixture</option>
                         </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="supply_payment" class="form-label">Supply / Cover Cost (&pound;)</label>
+                        <input type="number" step="0.01" min="0" name="supply_payment" id="supply_payment" class="form-input" value="0.00" placeholder="e.g. 75.00">
                     </div>
 
                     <div class="modal-footer">

@@ -10,6 +10,8 @@ if (!isset($_SESSION['staff_id'])) {
 $currentStaffId = (int)$_SESSION['staff_id'];
 $userRole = $_SESSION['role'] ?? 'Teacher';
 $isTeacher = ($userRole === 'Teacher');
+$isSLT = ($userRole === 'SLT Member');
+$isCoverSupervisor = ($userRole === 'Cover Supervisor');
 
 $validDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
 $todayName = date('l');
@@ -26,7 +28,6 @@ if ($selectedPeriod < 1 || $selectedPeriod > 6) {
     $selectedPeriod = 0;
 }
 
-// 1. Notifications strictly for the logged-in staff member
 $notifStmt = $pdo->prepare("
     SELECT notification_id, message, is_read, created_at
     FROM Notification
@@ -43,14 +44,12 @@ foreach ($notifications as $notif) {
     }
 }
 
-// 2. Distinct subjects for filter dropdown
 $subjectsList = $pdo->query("
     SELECT DISTINCT subject
     FROM Timetable
     ORDER BY subject ASC
 ")->fetchAll(PDO::FETCH_COLUMN);
 
-// 3. Query timetable slots for selected day, department, and period
 $sql = "
     SELECT 
         t.timetable_id,
@@ -94,7 +93,6 @@ $ttStmt = $pdo->prepare($sql);
 $ttStmt->execute($params);
 $timetableRows = $ttStmt->fetchAll();
 
-// 4. Summary stats for the selected day/filter
 $distinctTeachers = [];
 $coveredTodayOnView = 0;
 
@@ -121,10 +119,8 @@ $initialVisibleCount = min($initialPageSize, $totalRowsCount);
 <body>
     <div class="dashboard-wrapper">
 
-        <!-- Mobile Drawer Backdrop -->
         <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
         
-        <!-- Sidebar -->
         <aside class="sidebar" id="sidebar">
             <div class="sidebar-header">
                 <a href="index.php" class="logo-box">
@@ -138,7 +134,13 @@ $initialVisibleCount = min($initialPageSize, $totalRowsCount);
                     <img src="../assets/House-256.png" alt="Home" class="nav-icon">
                     <span class="nav-text">Home</span>
                 </a>
-                <?php if (!$isTeacher): ?>
+                <?php if ($isSLT): ?>
+                    <a href="reports.php" class="nav-link">
+                        <img src="../assets/reports.png" alt="Reports" class="nav-icon">
+                        <span class="nav-text">Reports</span>
+                    </a>
+                <?php endif; ?>
+                <?php if ($isCoverSupervisor): ?>
                     <a href="allocate.php" class="nav-link">
                         <img src="../assets/User-Add-256.png" alt="Assign Cover" class="nav-icon">
                         <span class="nav-text">Assign cover</span>
@@ -154,11 +156,11 @@ $initialVisibleCount = min($initialPageSize, $totalRowsCount);
                         <span class="nav-text">History</span>
                     </a>
                 <?php endif; ?>
-                <a href="#" class="nav-link">
+                <a href="resources.php" class="nav-link">
                     <img src="../assets/Folder-256.png" alt="Resources" class="nav-icon">
                     <span class="nav-text">Resources</span>
                 </a>
-                <a href="#" class="nav-link">
+                <a href="settings.php" class="nav-link">
                     <img src="../assets/Settings-02-256.png" alt="Settings" class="nav-icon">
                     <span class="nav-text">Settings</span>
                 </a>
@@ -178,10 +180,7 @@ $initialVisibleCount = min($initialPageSize, $totalRowsCount);
             </div>
         </aside>
 
-        <!-- Main Content -->
         <main class="main-content">
-            
-            <!-- Top Header -->
             <header class="top-header">
                 <div class="header-left">
                     <button type="button" id="sidebarToggle" class="toggle-btn" aria-label="Toggle Navigation" aria-expanded="false" title="Toggle Sidebar">&#9776;</button>
@@ -231,13 +230,12 @@ $initialVisibleCount = min($initialPageSize, $totalRowsCount);
                         </div>
                     </div>
 
-                    <a href="logout.php" class="header-icon-link" title="Log Out">
+                    <a href="settings.php" class="header-icon-link" title="Profile & Settings">
                         <img src="../assets/orange_profile.png" alt="Profile" class="header-icon">
                     </a>
                 </div>
             </header>
 
-            <!-- Banner + Day / Period / Department Filters -->
             <section class="welcome-banner allocate-banner">
                 <div>
                     <h1>School Timetable</h1>
@@ -287,7 +285,6 @@ $initialVisibleCount = min($initialPageSize, $totalRowsCount);
                 </form>
             </section>
 
-            <!-- 4 Stat Cards -->
             <section class="stats-grid">
                 <div class="stat-card">
                     <span class="stat-title">Selected Day</span>
@@ -307,7 +304,6 @@ $initialVisibleCount = min($initialPageSize, $totalRowsCount);
                 </div>
             </section>
 
-            <!-- Full-Width Timetable Panel -->
             <section class="panel-card">
                 <div class="panel-header">
                     <h2><?= htmlspecialchars($selectedDay) ?> <?= $selectedPeriod > 0 ? 'Period ' . $selectedPeriod : 'Periods (P1 &ndash; P6)' ?></h2>
@@ -350,7 +346,7 @@ $initialVisibleCount = min($initialPageSize, $totalRowsCount);
                                             <?php if ($selectedDay === $activeDay && $row['allocation_id']): ?>
                                                 <span class="status-covered"><?= htmlspecialchars($row['allocation_status'] ?? 'Covered') ?> (<?= htmlspecialchars($coverTeacherName) ?>)</span>
                                             <?php elseif ($selectedDay === $activeDay && $row['absence_id']): ?>
-                                                <?php if (!$isTeacher): ?>
+                                                <?php if ($isCoverSupervisor): ?>
                                                     <a href="allocate.php?lesson_id=<?= (int)$row['timetable_id'] ?>" class="status-uncovered">Needs Cover</a>
                                                 <?php else: ?>
                                                     <span class="status-uncovered">Needs Cover</span>

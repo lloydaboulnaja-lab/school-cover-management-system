@@ -10,6 +10,12 @@ if (!isset($_SESSION['staff_id'])) {
 $currentStaffId = (int)$_SESSION['staff_id'];
 $userRole = $_SESSION['role'] ?? 'Teacher';
 $isCoverSupervisor = ($userRole === 'Cover Supervisor');
+$isTeacher = ($userRole === 'Teacher');
+
+if ($isTeacher) {
+    header("Location: index.php");
+    exit;
+}
 
 $validDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
 $todayName = date('l');
@@ -18,88 +24,123 @@ $activeDay = in_array($todayName, $validDays, true) ? $todayName : 'Monday';
 $successMsg = '';
 $errorMsg = '';
 
-// 1. Handle Log Staff Absence POST Request (Cover Supervisor Only)
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['log_absence_submit'])) {
+$highlightStaffId = isset($_GET['highlight_staff']) ? (int)$_GET['highlight_staff'] : 0;
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['assign_cover'])) {
     if (!$isCoverSupervisor) {
-        $errorMsg = "Only a Cover Supervisor can log staff absences.";
+        $errorMsg = "Only a Cover Supervisor can assign cover allocations.";
     } else {
-        $absentStaffId = (int)($_POST['absent_staff_id'] ?? 0);
-        $absenceDate = trim($_POST['absence_date'] ?? '');
-        $absenceReason = trim($_POST['absence_reason'] ?? '');
+        $timetableId = (int)($_POST['timetable_id'] ?? 0);
+        $coverStaffId = (int)($_POST['cover_staff_id'] ?? 0);
 
-        if ($absentStaffId <= 0 || $absenceDate === '') {
-            $errorMsg = "Please select a staff member and a valid absence date.";
+        if ($timetableId <= 0 || $coverStaffId <= 0) {
+            $errorMsg = "Please select a valid lesson and covering teacher.";
         } else {
-            $dupStmt = $pdo->prepare("SELECT absence_id FROM Absences WHERE staff_id = ? AND date = ?");
-            $dupStmt->execute([$absentStaffId, $absenceDate]);
+            $lessonCheck = $pdo->prepare("
+                SELECT 
+                    t.timetable_id,
+                    t.period,
+                    t.Room,
+                    t.subject,
+                    COALESCE(t.year_group, 'Y9') AS year_group,
+                    s.first_Name AS absent_first,
+                    s.last_name AS absent_last,
+                    al.allocation_id
+                FROM Timetable t
+                INNER JOIN Absences a ON t.staff_id = a.staff_id AND a.date = CURRENT_DATE
+                INNER JOIN Staff s ON t.staff_id = s.staff_id
+                LEFT JOIN Allocation al ON t.timetable_id = al.timetable_id AND al.date = CURRENT_DATE
+                WHERE t.timetable_id = ? AND t.day_of_week = ?
+                LIMIT 1
+            ");
+            $lessonCheck->execute([$timetableId, $activeDay]);
+            $targetLesson = $lessonCheck->fetch();
 
-            if ($dupStmt->fetch()) {
-                $errorMsg = "This staff member is already logged as absent on that date.";
+            if (!$targetLesson) {
+                $errorMsg = "Selected lesson does not require cover today.";
+            } elseif (!empty($targetLesson['allocation_id'])) {
+                $errorMsg = "This lesson has already been allocated cover today.";
             } else {
-                $insertAbsence = $pdo->prepare("INSERT INTO Absences (staff_id, date, reason) VALUES (?, ?, ?)");
-                if ($insertAbsence->execute([$absentStaffId, $absenceDate, $absenceReason !== '' ? $absenceReason : 'Unplanned Absence'])) {
-                    $staffNameStmt = $pdo->prepare("SELECT first_Name, last_name FROM Staff WHERE staff_id = ?");
-                    $staffNameStmt->execute([$absentStaffId]);
-                    $staffRow = $staffNameStmt->fetch();
+                $teacherCheck = $pdo->prepare("
+                    SELECT staff_id, first_Name, last_name, hours
+                    FROM Staff
+                    WHERE staff_id = ?
+                      AND is_active = 1
+                      AND role = 'Teacher'
+                      AND staff_id NOT IN (SELECT staff_id FROM Absences WHERE date = CURRENT_DATE)
+                    LIMIT 1
+                ");
+                $teacherCheck->execute([$coverStaffId]);
+                $coverTeacher = $teacherCheck->fetch();
 
-                    $absenceDayName = date('l', strtotime($absenceDate));
-                    if (!in_array($absenceDayName, $validDays, true)) {
-                        $absenceDayName = 'Monday';
-                    }
-
-                    $lessonCountStmt = $pdo->prepare("SELECT COUNT(*) FROM Timetable WHERE staff_id = ? AND day_of_week = ?");
-                    $lessonCountStmt->execute([$absentStaffId, $absenceDayName]);
-                    $affectedLessons = (int)$lessonCountStmt->fetchColumn();
-
-                    $fullName = $staffRow ? trim($staffRow['first_Name'] . ' ' . $staffRow['last_name']) : 'Staff member';
-                    $successMsg = "Absence logged for " . $fullName . " (" . $absenceDate . ") — " . $affectedLessons . " lesson(s) queued for cover.";
+                if (!$coverTeacher) {
+                    $errorMsg = "Selected teacher is unavailable or absent today.";
+                } elseif ((int)$coverTeacher['hours'] <= 0) {
+                    $errorMsg = "Selected teacher has 0 remaining cover hours.";
                 } else {
-                    $errorMsg = "Failed to log absence. Please try again.";
+                    $periodNum = (int)$targetLesson['period'];
+
+                    $ttClashStmt = $pdo->prepare("
+                        SELECT COUNT(*)
+                        FROM Timetable
+                        WHERE staff_id = ? AND day_of_week = ? AND period = ?
+                    ");
+                    $ttClashStmt->execute([$coverStaffId, $activeDay, $periodNum]);
+                    $hasRegularClash = ((int)$ttClashStmt->fetchColumn() > 0);
+
+                    $alClashStmt = $pdo->prepare("
+                        SELECT COUNT(*)
+                        FROM Allocation al
+                        INNER JOIN Timetable t ON al.timetable_id = t.timetable_id
+                        WHERE al.staff_id = ? AND al.date = CURRENT_DATE AND t.period = ?
+                    ");
+                    $alClashStmt->execute([$coverStaffId, $periodNum]);
+                    $hasCoverClash = ((int)$alClashStmt->fetchColumn() > 0);
+
+                    if ($hasRegularClash || $hasCoverClash) {
+                        $errorMsg = "Period clash detected: " . trim($coverTeacher['first_Name'] . ' ' . $coverTeacher['last_name']) . " is already scheduled during Period " . $periodNum . ".";
+                    } else {
+                        try {
+                            $pdo->beginTransaction();
+
+                            $insertAlloc = $pdo->prepare("
+                                INSERT INTO Allocation (staff_id, timetable_id, date, status)
+                                VALUES (?, ?, CURRENT_DATE, 'Assigned')
+                            ");
+                            $insertAlloc->execute([$coverStaffId, $timetableId]);
+
+                            $decrementHours = $pdo->prepare("
+                                UPDATE Staff
+                                SET hours = GREATEST(hours - 1, 0)
+                                WHERE staff_id = ?
+                            ");
+                            $decrementHours->execute([$coverStaffId]);
+
+                            $absentFullName = trim($targetLesson['absent_first'] . ' ' . $targetLesson['absent_last']);
+                            $coverFullName = trim($coverTeacher['first_Name'] . ' ' . $coverTeacher['last_name']);
+                            $notifMessage = "Cover assigned: P" . $periodNum . " " . $targetLesson['subject'] . " (" . $targetLesson['year_group'] . ") in Room " . $targetLesson['Room'] . " for " . $absentFullName . ".";
+
+                            $insertNotif = $pdo->prepare("
+                                INSERT INTO Notification (staff_id, message, is_read)
+                                VALUES (?, ?, 0)
+                            ");
+                            $insertNotif->execute([$coverStaffId, $notifMessage]);
+
+                            $pdo->commit();
+                            $successMsg = "Cover assigned to " . $coverFullName . " for P" . $periodNum . " " . $targetLesson['subject'] . " (" . $targetLesson['Room'] . ").";
+                        } catch (PDOException $e) {
+                            if ($pdo->inTransaction()) {
+                                $pdo->rollBack();
+                            }
+                            $errorMsg = "Database error while assigning cover. Please try again.";
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-// 2. Handle One-Click Cover Allocation POST Request
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['allocate_submit'])) {
-    $timetable_id = (int)($_POST['timetable_id'] ?? 0);
-    $cover_staff_id = (int)($_POST['cover_staff_id'] ?? 0);
-
-    if ($timetable_id <= 0 || $cover_staff_id <= 0) {
-        $errorMsg = "Please select both an uncovered lesson and an available teacher.";
-    } else {
-        $checkAlloc = $pdo->prepare("SELECT allocation_id FROM Allocation WHERE timetable_id = ? AND date = CURRENT_DATE");
-        $checkAlloc->execute([$timetable_id]);
-
-        if ($checkAlloc->fetch()) {
-            $errorMsg = "This lesson has already been allocated cover for today.";
-        } else {
-            $lessonInfoStmt = $pdo->prepare("SELECT period, Room, subject, year_group FROM Timetable WHERE timetable_id = ?");
-            $lessonInfoStmt->execute([$timetable_id]);
-            $lessonInfo = $lessonInfoStmt->fetch();
-
-            $insertAlloc = $pdo->prepare("INSERT INTO Allocation (timetable_id, staff_id, date) VALUES (?, ?, CURRENT_DATE)");
-            
-            if ($insertAlloc->execute([$timetable_id, $cover_staff_id])) {
-                $updateHours = $pdo->prepare("UPDATE Staff SET hours = GREATEST(hours - 1, 0) WHERE staff_id = ?");
-                $updateHours->execute([$cover_staff_id]);
-
-                if ($lessonInfo) {
-                    $notifMessage = "Cover Assigned: P" . $lessonInfo['period'] . " " . $lessonInfo['subject'] . " (" . ($lessonInfo['year_group'] ?? 'Y9') . ") in " . $lessonInfo['Room'] . " today.";
-                    $insertNotif = $pdo->prepare("INSERT INTO Notification (staff_id, message, is_read) VALUES (?, ?, 0)");
-                    $insertNotif->execute([$cover_staff_id, $notifMessage]);
-                }
-
-                $successMsg = "Cover successfully allocated and teacher notified!";
-            } else {
-                $errorMsg = "Failed to allocate cover. Please try again.";
-            }
-        }
-    }
-}
-
-// 3. Notifications strictly for the logged-in staff member
 $notifStmt = $pdo->prepare("
     SELECT notification_id, message, is_read, created_at
     FROM Notification
@@ -116,120 +157,137 @@ foreach ($notifications as $notif) {
     }
 }
 
-// 4. Fetch uncovered lessons for today's weekday
-$uncoveredStmt = $pdo->prepare("
+$lessonsStmt = $pdo->prepare("
     SELECT 
         t.timetable_id,
         t.period,
         t.Room,
         t.subject,
         COALESCE(t.year_group, 'Y9') AS year_group,
-        s.staff_id AS absent_staff_id,
+        t.class_code,
         s.first_Name,
-        s.last_name
+        s.last_name,
+        a.reason AS absence_reason,
+        al.allocation_id,
+        al.status AS allocation_status,
+        cs.first_Name AS cover_first,
+        cs.last_name AS cover_last
     FROM Timetable t
     INNER JOIN Absences a ON t.staff_id = a.staff_id AND a.date = CURRENT_DATE
     INNER JOIN Staff s ON t.staff_id = s.staff_id
     LEFT JOIN Allocation al ON t.timetable_id = al.timetable_id AND al.date = CURRENT_DATE
-    WHERE al.allocation_id IS NULL
-      AND t.day_of_week = ?
-    ORDER BY t.period ASC
+    LEFT JOIN Staff cs ON al.staff_id = cs.staff_id
+    WHERE t.day_of_week = ?
+    ORDER BY t.period ASC, s.first_Name ASC
 ");
-$uncoveredStmt->execute([$activeDay]);
-$uncoveredLessons = $uncoveredStmt->fetchAll();
+$lessonsStmt->execute([$activeDay]);
+$lessons = $lessonsStmt->fetchAll();
 
-$selectedLessonId = isset($_GET['lesson_id']) ? (int)$_GET['lesson_id'] : ($uncoveredLessons[0]['timetable_id'] ?? 0);
+$uncoveredLessons = [];
+$coveredCount = 0;
+foreach ($lessons as $lRow) {
+    if ($lRow['allocation_id']) {
+        $coveredCount++;
+    } else {
+        $uncoveredLessons[] = $lRow;
+    }
+}
+
+$requestedLessonId = isset($_GET['lesson_id']) ? (int)$_GET['lesson_id'] : 0;
 $selectedLesson = null;
 
-foreach ($uncoveredLessons as $lesson) {
-    if ((int)$lesson['timetable_id'] === $selectedLessonId) {
-        $selectedLesson = $lesson;
-        break;
+if ($requestedLessonId > 0) {
+    foreach ($uncoveredLessons as $uLesson) {
+        if ((int)$uLesson['timetable_id'] === $requestedLessonId) {
+            $selectedLesson = $uLesson;
+            break;
+        }
     }
 }
-if (!$selectedLesson && !empty($uncoveredLessons)) {
+if ($selectedLesson === null && !empty($uncoveredLessons)) {
     $selectedLesson = $uncoveredLessons[0];
-    $selectedLessonId = (int)$selectedLesson['timetable_id'];
 }
 
-$highlightStaffId = isset($_GET['highlight_staff']) ? (int)$_GET['highlight_staff'] : 0;
+$rawTeachers = $pdo->query("
+    SELECT staff_id, first_Name, last_name, subject, hours
+    FROM Staff
+    WHERE is_active = 1
+      AND role = 'Teacher'
+      AND staff_id NOT IN (SELECT staff_id FROM Absences WHERE date = CURRENT_DATE)
+    ORDER BY hours DESC, first_Name ASC
+")->fetchAll();
 
-// 5. Fetch active teachers not absent today
-$teachersStmt = $pdo->query("
-    SELECT s.staff_id, s.first_Name, s.last_name, s.subject, s.hours
-    FROM Staff s
-    WHERE s.is_active = 1
-      AND s.role = 'Teacher'
-      AND s.staff_id NOT IN (SELECT staff_id FROM Absences WHERE date = CURRENT_DATE)
+$busyMap = [];
+$ttBusyStmt = $pdo->prepare("
+    SELECT staff_id, period, subject, Room
+    FROM Timetable
+    WHERE day_of_week = ?
 ");
-$rawTeachers = $teachersStmt->fetchAll();
+$ttBusyStmt->execute([$activeDay]);
+foreach ($ttBusyStmt->fetchAll() as $tb) {
+    $sid = (int)$tb['staff_id'];
+    $p = (int)$tb['period'];
+    $busyMap[$sid][$p] = 'Teaching ' . $tb['subject'] . ' (' . $tb['Room'] . ')';
+}
 
-$rankedTeachers = [];
-foreach ($rawTeachers as $teacher) {
-    $compatScore = 50;
-    $clashStatus = 'None';
+$alBusyRows = $pdo->query("
+    SELECT al.staff_id, t.period, t.subject, t.Room
+    FROM Allocation al
+    INNER JOIN Timetable t ON al.timetable_id = t.timetable_id
+    WHERE al.date = CURRENT_DATE
+")->fetchAll();
+foreach ($alBusyRows as $ab) {
+    $sid = (int)$ab['staff_id'];
+    $p = (int)$ab['period'];
+    $busyMap[$sid][$p] = 'Covering ' . $ab['subject'] . ' (' . $ab['Room'] . ')';
+}
+
+$evaluatedTeachers = [];
+$freeForSelectedCount = 0;
+
+foreach ($rawTeachers as $tRow) {
+    $sid = (int)$tRow['staff_id'];
+    $hoursLeft = (int)$tRow['hours'];
     $hasClash = false;
+    $clashDetail = 'None';
+    $score = 50 + min($hoursLeft, 15);
 
-    if ($selectedLesson) {
-        if (strcasecmp(trim($teacher['subject']), trim($selectedLesson['subject'])) === 0) {
-            $compatScore += 35;
-        }
-        $compatScore += min((int)$teacher['hours'], 15);
-
-        $ttClash = $pdo->prepare("SELECT timetable_id FROM Timetable WHERE staff_id = ? AND day_of_week = ? AND period = ?");
-        $ttClash->execute([$teacher['staff_id'], $activeDay, $selectedLesson['period']]);
-
-        $alClash = $pdo->prepare("
-            SELECT al.allocation_id 
-            FROM Allocation al
-            INNER JOIN Timetable t ON al.timetable_id = t.timetable_id
-            WHERE al.staff_id = ? AND al.date = CURRENT_DATE AND t.period = ?
-        ");
-        $alClash->execute([$teacher['staff_id'], $selectedLesson['period']]);
-
-        if ($ttClash->fetch() || $alClash->fetch()) {
-            $clashStatus = "P" . $selectedLesson['period'] . " Busy";
+    if ($selectedLesson !== null) {
+        $targetPeriod = (int)$selectedLesson['period'];
+        if (isset($busyMap[$sid][$targetPeriod])) {
             $hasClash = true;
+            $clashDetail = 'P' . $targetPeriod . ' Busy';
+        }
+        if (strcasecmp(trim($tRow['subject']), trim($selectedLesson['subject'])) === 0) {
+            $score += 35;
         }
     }
 
-    $teacher['compatibility'] = min($compatScore, 100);
-    $teacher['clash_status'] = $clashStatus;
-    $teacher['has_clash'] = $hasClash;
-    $teacher['is_highlighted'] = ((int)$teacher['staff_id'] === $highlightStaffId);
-    $rankedTeachers[] = $teacher;
+    $score = min($score, 100);
+    $canAllocate = ($selectedLesson !== null && !$hasClash && $hoursLeft > 0 && $isCoverSupervisor);
+
+    if ($selectedLesson !== null && !$hasClash && $hoursLeft > 0) {
+        $freeForSelectedCount++;
+    }
+
+    $tRow['has_clash'] = $hasClash;
+    $tRow['clash_detail'] = $clashDetail;
+    $tRow['compat_score'] = $score;
+    $tRow['can_allocate'] = $canAllocate;
+    $evaluatedTeachers[] = $tRow;
 }
 
-usort($rankedTeachers, function ($a, $b) {
-    if ($a['is_highlighted'] !== $b['is_highlighted']) {
-        return $b['is_highlighted'] <=> $a['is_highlighted'];
+usort($evaluatedTeachers, function ($a, $b) {
+    $aReady = (!$a['has_clash'] && (int)$a['hours'] > 0) ? 1 : 0;
+    $bReady = (!$b['has_clash'] && (int)$b['hours'] > 0) ? 1 : 0;
+    if ($aReady !== $bReady) {
+        return $bReady <=> $aReady;
     }
-    if ($a['has_clash'] !== $b['has_clash']) {
-        return $a['has_clash'] <=> $b['has_clash'];
+    if ($a['compat_score'] !== $b['compat_score']) {
+        return $b['compat_score'] <=> $a['compat_score'];
     }
-    return $b['compatibility'] <=> $a['compatibility'];
+    return (int)$b['hours'] <=> (int)$a['hours'];
 });
-
-// Active teaching staff for the Cover Supervisor absence modal
-$allActiveStaff = [];
-if ($isCoverSupervisor) {
-    $allActiveStaff = $pdo->query("
-        SELECT staff_id, first_Name, last_name, subject
-        FROM Staff
-        WHERE is_active = 1 AND role = 'Teacher'
-        ORDER BY first_Name ASC, last_name ASC
-    ")->fetchAll();
-}
-
-function getUrgencyBadge(int $period): array {
-    if ($period <= 2) {
-        return ['label' => 'Urgent', 'class' => 'urgency-urgent'];
-    } elseif ($period <= 4) {
-        return ['label' => 'Medium', 'class' => 'urgency-medium'];
-    } else {
-        return ['label' => 'Good', 'class' => 'urgency-good'];
-    }
-}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -239,14 +297,21 @@ function getUrgencyBadge(int $period): array {
     <title>Assign Cover - Hivemind ED</title>
     <link rel="stylesheet" href="style.css?v=8">
     <link rel="icon" href="fav.png">
+    <style>
+        .row-selected-lesson {
+            background-color: rgba(255, 140, 0, 0.10);
+        }
+        .row-highlighted-staff {
+            outline: 2px solid #FF8C00;
+            outline-offset: -2px;
+        }
+    </style>
 </head>
 <body>
     <div class="dashboard-wrapper">
 
-        <!-- Mobile Drawer Backdrop -->
         <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
-        
-        <!-- Sidebar -->
+
         <aside class="sidebar" id="sidebar">
             <div class="sidebar-header">
                 <a href="index.php" class="logo-box">
@@ -268,11 +333,11 @@ function getUrgencyBadge(int $period): array {
                     <img src="../assets/Calendar-Date-04-256.png" alt="Timetable" class="nav-icon">
                     <span class="nav-text">Timetable</span>
                 </a>
-                <a href="#" class="nav-link">
+                <a href="resources.php" class="nav-link">
                     <img src="../assets/Folder-256.png" alt="Resources" class="nav-icon">
                     <span class="nav-text">Resources</span>
                 </a>
-                <a href="#" class="nav-link">
+                <a href="settings.php" class="nav-link">
                     <img src="../assets/Settings-02-256.png" alt="Settings" class="nav-icon">
                     <span class="nav-text">Settings</span>
                 </a>
@@ -292,16 +357,14 @@ function getUrgencyBadge(int $period): array {
             </div>
         </aside>
 
-        <!-- Main Content -->
         <main class="main-content">
-            
-            <!-- Top Header -->
+
             <header class="top-header">
                 <div class="header-left">
                     <button type="button" id="sidebarToggle" class="toggle-btn" aria-label="Toggle Navigation" aria-expanded="false" title="Toggle Sidebar">&#9776;</button>
                     <div class="search-bar">
                         <img src="../assets/dark_search.png" alt="Search" class="search-icon-img">
-                        <input type="text" id="teacherSearch" data-filter-target="#teachersTable" placeholder="Search...">
+                        <input type="text" id="allocateTeacherSearch" data-filter-target="#allocateTeachersTable" placeholder="Filter teachers by name or subject...">
                     </div>
                 </div>
 
@@ -345,27 +408,24 @@ function getUrgencyBadge(int $period): array {
                         </div>
                     </div>
 
-                    <a href="logout.php" class="header-icon-link" title="Log Out">
+                    <a href="settings.php" class="header-icon-link" title="Profile & Settings">
                         <img src="../assets/orange_profile.png" alt="Profile" class="header-icon">
                     </a>
                 </div>
             </header>
 
-            <!-- Greeting Banner + Urgency Key -->
             <section class="welcome-banner allocate-banner">
                 <div>
-                    <h1>Hello <?= htmlspecialchars($_SESSION['user_name']); ?>!</h1>
+                    <h1>Cover Allocation Queue</h1>
+                    <p><?= htmlspecialchars(date('l, j F Y')) ?> (Active Schedule: <?= htmlspecialchars($activeDay) ?>)</p>
                 </div>
                 <div class="banner-controls-row">
-                    <div class="urgency-key-group">
-                        <img src="../assets/key.png" alt="Urgency Key" class="key-icon-img">
-                        <span class="urgency-pill urgency-urgent">Urgent</span>
-                        <span class="urgency-pill urgency-medium">Medium</span>
-                        <span class="urgency-pill urgency-good">Good</span>
-                    </div>
-                    <?php if ($isCoverSupervisor): ?>
-                        <button type="button" class="btn-new-issue" data-open-absence-modal>+ New Issue</button>
+                    <?php if ($selectedLesson !== null): ?>
+                        <span class="status-assigned">
+                            Target: P<?= (int)$selectedLesson['period'] ?> <?= htmlspecialchars($selectedLesson['subject']) ?> (<?= htmlspecialchars($selectedLesson['Room']) ?>)
+                        </span>
                     <?php endif; ?>
+                    <a href="index.php" class="btn-allocate">Back to Dashboard</a>
                 </div>
             </section>
 
@@ -377,45 +437,84 @@ function getUrgencyBadge(int $period): array {
                 <div class="alert-banner alert-error"><?= htmlspecialchars($errorMsg) ?></div>
             <?php endif; ?>
 
-            <!-- Two-Column Allocation Split -->
-            <section class="allocate-grid">
-                
-                <!-- Left Card: Uncovered Lessons -->
+            <section class="stats-grid">
+                <div class="stat-card">
+                    <span class="stat-title">Total Cover Queue</span>
+                    <span class="stat-value"><?= count($lessons) ?></span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-title">Uncovered Lessons</span>
+                    <span class="stat-value"><?= count($uncoveredLessons) ?></span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-title">Covered Today</span>
+                    <span class="stat-value"><?= $coveredCount ?></span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-title">Clash-Free Staff</span>
+                    <span class="stat-value"><?= $selectedLesson !== null ? $freeForSelectedCount : count($evaluatedTeachers) ?></span>
+                </div>
+            </section>
+
+            <section class="panels-grid">
+
                 <div class="panel-card">
                     <div class="panel-header">
-                        <h2>Uncovered Lessons (<?= htmlspecialchars($activeDay) ?>)</h2>
-                        <span class="panel-subtext"><?= count($uncoveredLessons) ?> remaining today</span>
+                        <h2>Absent Staff Lessons Today</h2>
+                        <span class="panel-subtext"><?= count($uncoveredLessons) ?> uncovered</span>
                     </div>
 
-                    <?php if (empty($uncoveredLessons)): ?>
-                        <div class="empty-state">All lessons for today are covered!</div>
+                    <?php if (empty($lessons)): ?>
+                        <div class="empty-state">No staff absences recorded for today.</div>
                     <?php else: ?>
                         <div class="table-responsive">
                             <table class="data-table">
                                 <thead>
                                     <tr>
-                                        <th>Lesson</th>
-                                        <th>Year group</th>
-                                        <th>Urgency</th>
-                                        <th>Period</th>
-                                        <th>Room</th>
+                                        <th>PERIOD</th>
+                                        <th>LESSON &amp; ABSENT STAFF</th>
+                                        <th>ROOM</th>
+                                        <th>STATUS / SELECT</th>
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    <?php foreach ($uncoveredLessons as $lesson): 
-                                        $urgency = getUrgencyBadge((int)$lesson['period']);
-                                        $isSelected = ((int)$lesson['timetable_id'] === $selectedLessonId);
-                                        $rowHref = 'allocate.php?lesson_id=' . (int)$lesson['timetable_id'] . ($highlightStaffId ? '&highlight_staff=' . $highlightStaffId : '');
+                                    <?php foreach ($lessons as $lesson): 
+                                        $tid = (int)$lesson['timetable_id'];
+                                        $isSelectedRow = ($selectedLesson !== null && (int)$selectedLesson['timetable_id'] === $tid);
+                                        $coverName = trim(($lesson['cover_first'] ?? '') . ' ' . ($lesson['cover_last'] ?? ''));
+                                        $allocState = $lesson['allocation_status'] ?? 'Assigned';
+                                        $selectParams = ['lesson_id' => $tid];
+                                        if ($highlightStaffId > 0) {
+                                            $selectParams['highlight_staff'] = $highlightStaffId;
+                                        }
                                     ?>
-                                        <tr class="lesson-row <?= $isSelected ? 'active-lesson-row' : '' ?>" data-href="<?= htmlspecialchars($rowHref) ?>">
+                                        <tr class="<?= $isSelectedRow ? 'row-selected-lesson' : '' ?>">
+                                            <td><strong>P<?= (int)$lesson['period'] ?></strong></td>
                                             <td>
-                                                <strong><?= htmlspecialchars($lesson['subject']) ?></strong>
-                                                <div class="sub-detail">Absent: <?= htmlspecialchars(trim($lesson['first_Name'] . ' ' . $lesson['last_name'])) ?></div>
+                                                <strong><?= htmlspecialchars($lesson['subject']) ?> (<?= htmlspecialchars($lesson['year_group']) ?>)</strong>
+                                                <div class="sub-detail">
+                                                    <?= htmlspecialchars(trim($lesson['first_Name'] . ' ' . $lesson['last_name'])) ?>
+                                                    <?php if (!empty($lesson['absence_reason'])): ?>
+                                                        &bull; <?= htmlspecialchars($lesson['absence_reason']) ?>
+                                                    <?php endif; ?>
+                                                </div>
                                             </td>
-                                            <td><?= htmlspecialchars($lesson['year_group']) ?></td>
-                                            <td><span class="urgency-pill <?= $urgency['class'] ?>"><?= $urgency['label'] ?></span></td>
-                                            <td>P<?= (int)$lesson['period'] ?></td>
                                             <td><?= htmlspecialchars($lesson['Room']) ?></td>
+                                            <td>
+                                                <?php if ($lesson['allocation_id']): ?>
+                                                    <?php if ($allocState === 'Completed'): ?>
+                                                        <span class="status-covered">Completed (<?= htmlspecialchars($coverName) ?>)</span>
+                                                    <?php elseif ($allocState === 'Acknowledged'): ?>
+                                                        <span class="status-acknowledged">Acknowledged (<?= htmlspecialchars($coverName) ?>)</span>
+                                                    <?php else: ?>
+                                                        <span class="status-assigned">Assigned (<?= htmlspecialchars($coverName) ?>)</span>
+                                                    <?php endif; ?>
+                                                <?php elseif ($isSelectedRow): ?>
+                                                    <span class="status-uncovered">Selected</span>
+                                                <?php else: ?>
+                                                    <a href="allocate.php?<?= htmlspecialchars(http_build_query($selectParams)) ?>" class="btn-allocate">Select</a>
+                                                <?php endif; ?>
+                                            </td>
                                         </tr>
                                     <?php endforeach; ?>
                                 </tbody>
@@ -424,114 +523,77 @@ function getUrgencyBadge(int $period): array {
                     <?php endif; ?>
                 </div>
 
-                <!-- Right Card: Available Teachers -->
                 <div class="panel-card">
                     <div class="panel-header">
-                        <h2>Available teachers</h2>
-                        <?php if ($selectedLesson): ?>
-                            <span class="panel-subtext">
-                                Matching for <strong>P<?= (int)$selectedLesson['period'] ?> <?= htmlspecialchars($selectedLesson['subject']) ?></strong>
-                            </span>
-                        <?php endif; ?>
+                        <h2>Available Teachers</h2>
+                        <span class="panel-subtext">
+                            <?php if ($selectedLesson !== null): ?>
+                                Evaluating P<?= (int)$selectedLesson['period'] ?> <?= htmlspecialchars($selectedLesson['subject']) ?>
+                            <?php else: ?>
+                                All lessons covered
+                            <?php endif; ?>
+                        </span>
                     </div>
 
-                    <div class="table-responsive">
-                        <table class="data-table" id="teachersTable">
-                            <thead>
-                                <tr>
-                                    <th>Teachers</th>
-                                    <th>Compatibility</th>
-                                    <th>Clashes</th>
-                                    <th>Allocate</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                <?php foreach ($rankedTeachers as $teacher): 
-                                    $score = $teacher['compatibility'];
-                                    $badgeClass = $score >= 80 ? 'compat-high' : ($score >= 60 ? 'compat-med' : 'compat-low');
-                                ?>
-                                    <tr class="<?= $teacher['is_highlighted'] ? 'highlighted-teacher-row' : '' ?>">
-                                        <td>
-                                            <strong><?= htmlspecialchars(trim($teacher['first_Name'] . ' ' . $teacher['last_name'])) ?></strong>
-                                            <div class="sub-detail"><?= htmlspecialchars($teacher['subject']) ?> &bull; <?= (int)$teacher['hours'] ?>h left</div>
-                                        </td>
-                                        <td>
-                                            <span class="compat-badge <?= $badgeClass ?>"><?= $score ?>%</span>
-                                        </td>
-                                        <td>
-                                            <span class="<?= $teacher['has_clash'] ? 'clash-warning' : 'clash-none' ?>">
-                                                <?= htmlspecialchars($teacher['clash_status']) ?>
-                                            </span>
-                                        </td>
-                                        <td>
-                                            <?php if ($selectedLesson && !$teacher['has_clash']): ?>
-                                                <form method="POST" action="allocate.php" class="inline-form">
-                                                    <input type="hidden" name="timetable_id" value="<?= (int)$selectedLesson['timetable_id'] ?>">
-                                                    <input type="hidden" name="cover_staff_id" value="<?= (int)$teacher['staff_id'] ?>">
-                                                    <button type="submit" name="allocate_submit" class="btn-allocate">Allocate</button>
-                                                </form>
-                                            <?php else: ?>
-                                                <button type="button" class="btn-allocate btn-disabled" disabled>
-                                                    <?= $teacher['has_clash'] ? 'Clash' : 'Allocate' ?>
-                                                </button>
-                                            <?php endif; ?>
-                                        </td>
+                    <?php if (empty($evaluatedTeachers)): ?>
+                        <div class="empty-state">No active teachers available today.</div>
+                    <?php else: ?>
+                        <div class="table-responsive">
+                            <table class="data-table" id="allocateTeachersTable">
+                                <thead>
+                                    <tr>
+                                        <th>TEACHER</th>
+                                        <th>CLASH</th>
+                                        <th>HOURS</th>
+                                        <th>MATCH</th>
+                                        <th>ACTION</th>
                                     </tr>
-                                <?php endforeach; ?>
-                            </tbody>
-                        </table>
-                    </div>
+                                </thead>
+                                <tbody>
+                                    <?php foreach ($evaluatedTeachers as $teacher): 
+                                        $tid = (int)$teacher['staff_id'];
+                                        $score = (int)$teacher['compat_score'];
+                                        $badgeClass = $score >= 80 ? 'compat-high' : ($score >= 60 ? 'compat-med' : 'compat-low');
+                                        $isHighlighted = ($highlightStaffId > 0 && $highlightStaffId === $tid);
+                                    ?>
+                                        <tr class="<?= $isHighlighted ? 'row-highlighted-staff' : '' ?>">
+                                            <td>
+                                                <strong><?= htmlspecialchars(trim($teacher['first_Name'] . ' ' . $teacher['last_name'])) ?></strong>
+                                                <div class="sub-detail"><?= htmlspecialchars($teacher['subject']) ?></div>
+                                            </td>
+                                            <td>
+                                                <?php if ($teacher['has_clash']): ?>
+                                                    <span class="status-uncovered"><?= htmlspecialchars($teacher['clash_detail']) ?></span>
+                                                <?php else: ?>
+                                                    <span class="clash-none">None</span>
+                                                <?php endif; ?>
+                                            </td>
+                                            <td><?= (int)$teacher['hours'] ?> hrs</td>
+                                            <td><span class="compat-badge <?= $badgeClass ?>"><?= $score ?>%</span></td>
+                                            <td>
+                                                <?php if ($teacher['can_allocate'] && $selectedLesson !== null): ?>
+                                                    <form method="POST" action="allocate.php" class="inline-form">
+                                                        <input type="hidden" name="timetable_id" value="<?= (int)$selectedLesson['timetable_id'] ?>">
+                                                        <input type="hidden" name="cover_staff_id" value="<?= $tid ?>">
+                                                        <button type="submit" name="assign_cover" value="1" class="btn-allocate">Allocate</button>
+                                                    </form>
+                                                <?php else: ?>
+                                                    <button type="button" class="btn-allocate btn-disabled" disabled>
+                                                        <?= $selectedLesson === null ? 'Complete' : ($teacher['has_clash'] ? 'Busy' : 'No Hours') ?>
+                                                    </button>
+                                                <?php endif; ?>
+                                            </td>
+                                        </tr>
+                                    <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                    <?php endif; ?>
                 </div>
 
             </section>
         </main>
     </div>
-
-    <?php if ($isCoverSupervisor): ?>
-        <!-- Log Staff Absence Modal (+ New Issue) -->
-        <div class="modal-backdrop" id="absenceModal" aria-hidden="true">
-            <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="absenceModalTitle">
-                <div class="modal-header">
-                    <h3 id="absenceModalTitle">Log Staff Absence</h3>
-                    <button type="button" class="modal-close-btn" id="closeAbsenceModal" aria-label="Close modal">&times;</button>
-                </div>
-                <form method="POST" action="allocate.php" class="modal-body">
-                    <div class="form-group">
-                        <label for="absent_staff_id" class="form-label">Staff Member</label>
-                        <select name="absent_staff_id" id="absent_staff_id" class="form-input" required>
-                            <option value="">-- Select Teacher --</option>
-                            <?php foreach ($allActiveStaff as $staffMember): ?>
-                                <option value="<?= (int)$staffMember['staff_id'] ?>">
-                                    <?= htmlspecialchars(trim($staffMember['first_Name'] . ' ' . $staffMember['last_name']) . ' (' . $staffMember['subject'] . ')') ?>
-                                </option>
-                            <?php endforeach; ?>
-                        </select>
-                    </div>
-
-                    <div class="form-group">
-                        <label for="absence_date" class="form-label">Absence Date</label>
-                        <input type="date" name="absence_date" id="absence_date" class="form-input" value="<?= date('Y-m-d') ?>" required>
-                    </div>
-
-                    <div class="form-group">
-                        <label for="absence_reason" class="form-label">Reason</label>
-                        <select name="absence_reason" id="absence_reason" class="form-input" required>
-                            <option value="Illness">Illness</option>
-                            <option value="Medical Appointment">Medical Appointment</option>
-                            <option value="Training / CPD">Training / CPD</option>
-                            <option value="Personal Leave">Personal Leave</option>
-                            <option value="School Trip / Fixture">School Trip / Fixture</option>
-                        </select>
-                    </div>
-
-                    <div class="modal-footer">
-                        <button type="button" class="btn-modal-cancel" id="cancelAbsenceModal">Cancel</button>
-                        <button type="submit" name="log_absence_submit" class="btn-modal-submit">Log Absence</button>
-                    </div>
-                </form>
-            </div>
-        </div>
-    <?php endif; ?>
 
     <script src="script.js?v=8"></script>
 </body>
