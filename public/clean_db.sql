@@ -3,6 +3,9 @@
 -- All accounts use password: password123
 -- =========================================================================
 
+CREATE DATABASE IF NOT EXISTS cover_system CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+USE cover_system;
+
 SET FOREIGN_KEY_CHECKS = 0;
 
 DROP TABLE IF EXISTS Notification;
